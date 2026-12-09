@@ -2,6 +2,7 @@
 AlmaLinux Build System git wrapper.
 """
 
+import bz2
 import collections
 import errno
 import fcntl
@@ -9,7 +10,6 @@ import functools
 import hashlib
 import logging
 import os
-import shlex
 import re
 import shutil
 import subprocess
@@ -54,6 +54,33 @@ class GitError(Exception):
             Error message.
         """
         super().__init__(message)
+
+
+def check_git_cmd_arg(name, value):
+    """
+    Verifies that a value which is passed to a git command as a positional
+    argument (a reference, a repository, a tag name, etc.) can't be
+    interpreted as a command line option.
+
+    @type name:   str
+    @param name:  Argument name for an error message.
+    @type value:  str
+    @param value: Argument value.
+
+    @raise GitError: If the value is not a non-empty string, starts with a
+        dash or contains control characters.
+    @rtype:       str
+    @return:      The same value.
+    """
+    if not isinstance(value, str) or not value:
+        raise GitError(f'git {name} must be a non-empty string')
+    if value.startswith('-'):
+        raise GitError(f'git {name} must not start with a dash: {value!r}')
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise GitError(
+            f'git {name} must not contain control characters: {value!r}'
+        )
+    return value
 
 
 class GitCommandError(GitError, CommandExecutionError):
@@ -333,9 +360,13 @@ def git_push(
 
     @raise GitError: If git return status is not 0.
     """
-    cmd = ["git", "push", shlex.quote(repository)]
+    check_git_cmd_arg('repository', repository)
+    if branch:
+        # an empty branch means master, like before
+        check_git_cmd_arg('branch', str(branch))
+    cmd = ["git", "push", repository]
     if tags:
-        cmd.append(" --tags")
+        cmd.insert(2, "--tags")
     if gerrit:
         if branch:
             cmd_str = "HEAD:refs/for/{}".format(str(branch))
@@ -344,8 +375,10 @@ def git_push(
         if reviewers:
             formatted_reviewers = []
             for reviewer in reviewers:
-                add_reviewer = "r='{0}'".format(reviewer)
-                formatted_reviewers.append(add_reviewer)
+                reviewer = check_git_cmd_arg('reviewer', str(reviewer))
+                if re.search(r'[\s,%\'"]', reviewer):
+                    raise GitError(f'invalid gerrit reviewer {reviewer!r}')
+                formatted_reviewers.append("r={0}".format(reviewer))
             cmd_rev = ",".join(formatted_reviewers)
             cmd_str = cmd_str + '%' + cmd_rev
         cmd.append(cmd_str)
@@ -355,12 +388,10 @@ def git_push(
             cmd.append(str(branch))
         else:
             cmd.append("master")
-    cmd = " ".join(cmd)
     try:
         proc = subprocess.Popen(
             cmd,
             cwd=repo_dir,
-            shell=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )
@@ -391,13 +422,14 @@ def git_create_tag(repo_dir, git_tag, force=False):
     @param force:    Replace an existing tag instead of failing if True.
     """
     try:
-        cmd = "git tag"
+        check_git_cmd_arg('tag', git_tag)
+        cmd = ["git", "tag"]
         if force:
-            cmd += " -f"
+            cmd.append("-f")
+        cmd.extend(("--", git_tag))
         proc = subprocess.Popen(
-            f"{cmd} {shlex.quote(git_tag)}",
+            cmd,
             cwd=repo_dir,
-            shell=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )
@@ -423,16 +455,16 @@ def git_commit(repo_dir, message, commit_all=True, signoff=False):
     @type commit_all:  bool
     @param commit_all: See git-commit --all argument description.
     """
-    cmd = f"git commit -m {shlex.quote(message)}"
+    cmd = ["git", "commit"]
     if commit_all:
-        cmd = f"git commit -a -m {shlex.quote(message)}"
+        cmd.append("-a")
+    cmd.extend(("-m", message))
     if signoff:
-        cmd += " --signoff"
+        cmd.append("--signoff")
     try:
         proc = subprocess.Popen(
             cmd,
             cwd=repo_dir,
-            shell=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )
@@ -548,6 +580,7 @@ def git_checkout(repo_dir, ref, options=None):
     @param options:  Additional options for git checkout command
     """
     try:
+        check_git_cmd_arg('reference', ref)
         cmd = ["git", "checkout"]
         if isinstance(options, (list, tuple)):
             cmd.extend(options)
@@ -633,30 +666,49 @@ class WrappedGitRepo:
         @type exclude:         list
         @param exclude:        list of exclude files/folders
         """
-        cmd = "git archive "
-        if archive_format == "tar.bz2":
-            cmd += "--format=tar "
-        else:
-            cmd += "--format={0} --output={1} ".format(
-                archive_format, archive_path
+        check_git_cmd_arg('reference', ref)
+        # a relative path is resolved against the repository directory,
+        # just like git does it for the --output argument
+        archive_path = os.path.join(self.__repo_dir, archive_path)
+        compress = archive_format == "tar.bz2"
+        if compress:
+            fd, output_path = tempfile.mkstemp(
+                prefix='.git_archive_',
+                suffix='.tar',
+                dir=os.path.dirname(archive_path),
             )
+            os.close(fd)
+        else:
+            output_path = archive_path
+        cmd = [
+            "git",
+            "archive",
+            "--format={0}".format("tar" if compress else archive_format),
+            "--output={0}".format(output_path),
+        ]
         if prefix:
-            cmd += "--prefix={0} ".format(prefix)
-        cmd += ref
-        if archive_format == "tar.bz2":
-            cmd += " | bzip2 > {0}".format(archive_path)
-        proc = subprocess.Popen(
-            cmd,
-            cwd=self.__repo_dir,
-            shell=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
-        out, _ = proc.communicate()
+            cmd.append("--prefix={0}".format(prefix))
+        cmd.extend(("--", ref))
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=self.__repo_dir,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+            out, _ = proc.communicate()
+            if proc.returncode != 0:
+                raise GitError(f"cannot execute git archive command: {out}")
+            if compress:
+                with open(output_path, 'rb') as src_fd, bz2.open(
+                    archive_path, 'wb'
+                ) as dst_fd:
+                    shutil.copyfileobj(src_fd, dst_fd)
+        finally:
+            if compress and os.path.exists(output_path):
+                os.remove(output_path)
         if exclude:
             self.remove_from_tarball(archive_path, exclude)
-        if proc.returncode != 0:
-            raise GitError(f"cannot execute git archive command: {out}")
 
     def remove_from_tarball(self, archive_path, exclude, tmp_dir=None):
         working_dir = None
@@ -665,9 +717,8 @@ class WrappedGitRepo:
             sources_dir = os.path.join(working_dir, 'sources')
             os.makedirs(sources_dir)
             proc = subprocess.Popen(
-                'tar -xjpf {0}'.format(archive_path),
+                ['tar', '-xjpf', os.path.abspath(archive_path)],
                 cwd=sources_dir,
-                shell=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
             )
@@ -690,9 +741,8 @@ class WrappedGitRepo:
                 working_dir, os.path.basename(archive_path)
             )
             proc = subprocess.Popen(
-                'tar -cjpf {0} .'.format(new_archive_path),
+                ['tar', '-cjpf', new_archive_path, '.'],
                 cwd=sources_dir,
-                shell=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
             )
@@ -765,7 +815,7 @@ class WrappedGitRepo:
             cmd.extend(['--branch', branch])
         if mirror:
             cmd.append('--mirror')
-        cmd.extend([repo_url, repo_dir])
+        cmd.extend(['--', repo_url, repo_dir])
 
         last_ret_code = 0
         stdout = ''
@@ -808,11 +858,12 @@ class WrappedGitRepo:
         @param ref:        Git reference to fetch.
         """
         try:
-            cmd = "git fetch {0} {1}".format(repository, ref)
+            check_git_cmd_arg('repository', repository)
+            check_git_cmd_arg('reference', ref)
+            cmd = ["git", "fetch", "--", repository, ref]
             proc = subprocess.Popen(
                 cmd,
                 cwd=self.__repo_dir,
-                shell=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
             )
@@ -1086,7 +1137,7 @@ class MirroredGitRepo:
             cmd.extend(git_opts)
         if mirror:
             cmd.append("--mirror")
-        cmd.extend((repo_url, target_dir))
+        cmd.extend(("--", repo_url, target_dir))
         self.__logger.debug(
             "__clone_repo: environment variables {0}".format(env)
         )
