@@ -357,8 +357,53 @@ class SrcRPMHeaderWrapper(RPMHeaderWrapper):
         return self.__sources[:]
 
 
+MACRO_NAME_RE = re.compile(r'^%?[A-Za-z_][A-Za-z0-9_]*$')
+# RPM constructs which execute code or re-expand their argument: shell,
+# Lua, expression macros and %{expand:...} (which allows assembling any of
+# the previous ones from harmless looking pieces)
+FORBIDDEN_MACRO_VALUE_RE = re.compile(
+    r'%\s*[(\[]|lua\s*:|expand\s*:', re.IGNORECASE
+)
+
+
+def validate_macro_definitions(macros):
+    """
+    Verifies that RPM macro definitions don't contain constructs which are
+    executed by librpm when expanded.
+
+    @type macros:  dict
+    @param macros: RPM macro definitions.
+
+    @raise ValueError: If a macro name or value is invalid.
+    """
+    for key, value in (macros or {}).items():
+        if not isinstance(key, str) or not MACRO_NAME_RE.match(key):
+            raise ValueError('invalid RPM macro name {0!r}'.format(key))
+        if not isinstance(value, str):
+            raise ValueError(
+                'RPM macro {0!r} value must be a string'.format(key)
+            )
+        if any(ord(char) < 32 for char in value):
+            raise ValueError(
+                'RPM macro {0!r} value must not contain control '
+                'characters'.format(key)
+            )
+        if FORBIDDEN_MACRO_VALUE_RE.search(value):
+            raise ValueError(
+                'RPM macro {0!r} value must not contain shell, Lua, '
+                'expression or expand macros'.format(key)
+            )
+
+
 class SpecParser():
-    """RPM spec files parser."""
+    """
+    RPM spec files parser.
+
+    Warning: librpm executes shell (``%(...)``) and Lua (``%{lua:...}``)
+    macros while parsing a spec file, so this class must never be used for
+    untrusted (e.g. user supplied) spec files outside of an isolated
+    environment.
+    """
 
     def __init__(self, spec_file, macros=None):
         """
@@ -366,8 +411,12 @@ class SpecParser():
         @param spec_file: Spec file path.
         @type macros:     dict
         @param macros:    Additional RPM macro definitions (e.g.
-            {"dist": ".el6", "rhel": "6"}).
+            {"dist": ".el6", "rhel": "6"}). Values which contain shell,
+            Lua, expression or expand macros are rejected.
+
+        @raise ValueError: If macro definitions are invalid.
         """
+        validate_macro_definitions(macros)
         try:
             if macros:
                 for key, value in macros.items():

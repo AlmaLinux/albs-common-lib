@@ -2,10 +2,12 @@
 AlmaLinux Build System functions for working with RPM files.
 """
 
+import hashlib
 import os
 import stat
 import subprocess
 import re
+import tempfile
 
 import lxml.etree
 import rpm
@@ -61,17 +63,39 @@ def srpm_cpio_sha256sum(srpm_path):
     pipelines containing 3 or more commands (see AL-3388) so we had to use
     subprocess.Popen here.
     """
-    cmd = 'rpm2cpio {0} | cpio -i --to-stdout --quiet | sha256sum'.format(
-        srpm_path
-    )
-    proc = subprocess.Popen(
-        cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-    )
-    out, err = proc.communicate()
-    if proc.returncode != 0:
-        message = 'Can not calculate checksum: {0}'.format(err)
-        raise CommandExecutionError(message, proc.returncode, out, err, cmd)
-    return out.split()[0]
+    rpm2cpio_cmd = ['rpm2cpio', os.path.abspath(srpm_path)]
+    cpio_cmd = ['cpio', '-i', '--to-stdout', '--quiet']
+    cmd = '{0} | {1}'.format(' '.join(rpm2cpio_cmd), ' '.join(cpio_cmd))
+    checksum = hashlib.sha256()
+    with tempfile.TemporaryFile() as rpm2cpio_err, tempfile.TemporaryFile(
+    ) as cpio_err:
+        rpm2cpio = subprocess.Popen(
+            rpm2cpio_cmd, stdout=subprocess.PIPE, stderr=rpm2cpio_err
+        )
+        cpio = subprocess.Popen(
+            cpio_cmd,
+            stdin=rpm2cpio.stdout,
+            stdout=subprocess.PIPE,
+            stderr=cpio_err,
+        )
+        # allow rpm2cpio to receive SIGPIPE if cpio exits early
+        rpm2cpio.stdout.close()
+        for chunk in iter(lambda: cpio.stdout.read(65536), b''):
+            checksum.update(chunk)
+        cpio.stdout.close()
+        cpio.wait()
+        rpm2cpio.wait()
+        for proc, err_fd in ((rpm2cpio, rpm2cpio_err), (cpio, cpio_err)):
+            if proc.returncode != 0:
+                err_fd.seek(0)
+                err = err_fd.read()
+                message = 'Can not calculate checksum: {0}'.format(err)
+                raise CommandExecutionError(
+                    message, proc.returncode, b'', err, cmd
+                )
+    # NOTE: bytes are returned for backward compatibility, the previous
+    #       implementation returned the sha256sum command output
+    return checksum.hexdigest().encode('ascii')
 
 
 def rpm2cpio_unpack(srpm_path, target_dir):
